@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# ship - Fake Urbit ship manager
+# Usage: ship <command> [name]
+
+URBIT_BIN="$HOME/urbit/urbit"
+SHIPS_DIR="$HOME"
+SHIPS_DB="$HOME/.fakeships.json"
+BASE_PORT=8082
+TAILSCALE_OFFSET=363   # web_port + 363 = tailscale HTTPS port (80→443, 8080→8443, etc.)
+TAILSCALE_HOST="nc2s-mac-mini.tailf4f722.ts.net"
+
+# ANSI colors
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'
+BOLD=$'\033[1m'
+NC=$'\033[0m'
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+
+${BOLD}ship${NC} — Fake Urbit ship manager
+
+  ${BOLD}ship new${NC} name         Create and boot a new fake ship
+  ${BOLD}ship start${NC} name       Start an existing ship
+  ${BOLD}ship stop${NC} name        Gracefully stop a running ship
+  ${BOLD}ship list${NC}             List all ships with live status + URLs
+  ${BOLD}ship attach${NC} name      Attach to ship's tmux dojo session
+  ${BOLD}ship rm${NC} name          Delete ship pier (with confirmation)
+  ${BOLD}ship ports${NC}            Show all port assignments
+  ${BOLD}ship help${NC}             Show this help
+
+  ${BOLD}Note:${NC} Skip the ~ prefix — zsh expands it before the script sees it.
+        Use: ship new nec     (not: ship new ~nec)
+        Quoted tilde also works: ship new '~nec'
+
+EOF
+}
+
+# Strip leading ~ from ship name
+normalize() {
+    echo "${1#\~}"
+}
+
+# Ensure DB file exists
+init_db() {
+    if [[ ! -f "$SHIPS_DB" ]]; then
+        echo '{"ships":{}}' > "$SHIPS_DB"
+    fi
+}
+
+# Return 0 if ship is registered
+ship_exists() {
+    local name="$1"
+    jq -e ".ships[\"$name\"] != null" "$SHIPS_DB" > /dev/null 2>&1
+}
+
+# Get a field from a ship's record
+ship_get() {
+    local name="$1" field="$2"
+    jq -r ".ships[\"$name\"].$field" "$SHIPS_DB"
+}
+
+# Return 0 if the ship's tmux session is alive
+session_running() {
+    local name="$1"
+    tmux has-session -t "$name" 2>/dev/null
+}
+
+# Find the next available port (not already assigned in DB)
+next_port() {
+    local port=$BASE_PORT
+    while true; do
+        local in_use
+        in_use=$(jq --argjson p "$port" '[.ships[] | select(.port == $p)] | length' "$SHIPS_DB")
+        if [[ "$in_use" -eq 0 ]]; then
+            echo "$port"
+            return
+        fi
+        ((port++))
+    done
+}
+
+# Write a ship record into the DB
+# web_port = ames port (same number; HTTP TCP and Ames UDP don't conflict)
+# tailscale_port = web_port + TAILSCALE_OFFSET
+register_ship() {
+    local name="$1" port="$2" created="$3" pier="$4"
+    local web_port="$port"
+    local tailscale_port=$(( port + TAILSCALE_OFFSET ))
+    local session="$name"
+    local tmp
+    tmp=$(mktemp)
+    jq --arg n "$name" \
+       --argjson port "$port" \
+       --argjson web_port "$web_port" \
+       --argjson tailscale_port "$tailscale_port" \
+       --arg created "$created" \
+       --arg session "$session" \
+       --arg pier "$pier" \
+       '.ships[$n] = {
+           port: $port,
+           web_port: $web_port,
+           tailscale_port: $tailscale_port,
+           created: $created,
+           session: $session,
+           pier: $pier
+       }' \
+       "$SHIPS_DB" > "$tmp" && mv "$tmp" "$SHIPS_DB"
+}
+
+# Add tailscale serve entry for a ship
+tailscale_add() {
+    local web_port="$1" tailscale_port="$2"
+    tailscale serve --bg --https="$tailscale_port" "http://127.0.0.1:$web_port" 2>&1
+}
+
+# Remove tailscale serve entry for a ship
+tailscale_remove() {
+    local tailscale_port="$1"
+    tailscale serve --https="$tailscale_port" off 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_new() {
+    local name
+    name=$(normalize "$1")
+    local pier="$SHIPS_DIR/$name"
+
+    init_db
+
+    if ship_exists "$name"; then
+        echo -e "${RED}Error:${NC} ~$name is already registered. Use 'ship start $name' to run it."
+        exit 1
+    fi
+
+    # If pier already exists, offer to register + start it
+    if [[ -d "$pier" ]]; then
+        echo -e "${YELLOW}Warning:${NC} Pier already exists at $pier"
+        read -rp "Register existing pier? [y/N] " confirm
+        if [[ "$confirm" =~ ^[Yy]$ ]]; then
+            local port
+            port=$(next_port)
+            register_ship "$name" "$port" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pier"
+            local ts_port=$(( port + TAILSCALE_OFFSET ))
+            echo -e "${GREEN}✓${NC} Registered ~$name (port $port, tailscale :$ts_port). Starting..."
+            _start_session "$name"
+            tailscale_add "$port" "$ts_port"
+            echo -e "   URL: https://${TAILSCALE_HOST}:${ts_port}/"
+            return
+        else
+            echo "Aborted."
+            exit 0
+        fi
+    fi
+
+    local port
+    port=$(next_port)
+    local ts_port=$(( port + TAILSCALE_OFFSET ))
+
+    echo -e "${BLUE}Booting${NC} ~$name on port $port (tailscale :$ts_port)..."
+
+    # Reserve in DB before starting (port is now taken)
+    register_ship "$name" "$port" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pier"
+
+    # Boot the ship in a new tmux session
+    local session="$name"
+    tmux new-session -d -s "$session" -c "$SHIPS_DIR"
+    tmux send-keys -t "$session" "$URBIT_BIN --fake '~$name' -p $port --http-port $port" Enter
+
+    # Wire up tailscale serve
+    tailscale_add "$port" "$ts_port" > /dev/null
+
+    echo -e "${GREEN}✓${NC} ~$name created!"
+    echo -e "   Ames port:  $port"
+    echo -e "   HTTP port:  $port"
+    echo -e "   Tailscale:  https://${TAILSCALE_HOST}:${ts_port}/"
+    echo -e "   Session:    $session"
+    echo -e "   Attach:     ship attach $name"
+}
+
+cmd_start() {
+    local name
+    name=$(normalize "$1")
+
+    init_db
+
+    if ! ship_exists "$name"; then
+        echo -e "${RED}Error:${NC} ~$name is not registered. Use 'ship new $name' to create it."
+        exit 1
+    fi
+
+    if session_running "$name"; then
+        local session
+        session=$(ship_get "$name" "session")
+        echo -e "${YELLOW}Already running:${NC} ~$name (session: $session)"
+        return
+    fi
+
+    local pier
+    pier=$(ship_get "$name" "pier")
+
+    if [[ ! -d "$pier" ]]; then
+        echo -e "${RED}Error:${NC} Pier not found at $pier"
+        exit 1
+    fi
+
+    echo -e "${BLUE}Starting${NC} ~$name..."
+    _start_session "$name"
+}
+
+# Internal: start a ship's tmux session (assumes registered + pier exists)
+_start_session() {
+    local name="$1"
+    local port web_port pier session ts_port
+    port=$(ship_get "$name" "port")
+    web_port=$(ship_get "$name" "web_port")
+    pier=$(ship_get "$name" "pier")
+    session="$name"
+    ts_port=$(ship_get "$name" "tailscale_port")
+
+    # Fallback for old DB entries without web_port/tailscale_port
+    [[ "$web_port" == "null" || -z "$web_port" ]] && web_port="$port"
+    [[ "$ts_port" == "null" || -z "$ts_port" ]] && ts_port=$(( port + TAILSCALE_OFFSET ))
+
+    tmux new-session -d -s "$session" -c "$SHIPS_DIR"
+    tmux send-keys -t "$session" "$URBIT_BIN -p $port --http-port $web_port '$pier'" Enter
+
+    echo -e "${GREEN}✓${NC} ~$name started"
+    echo -e "   HTTP port:  $web_port"
+    echo -e "   URL:        https://${TAILSCALE_HOST}:${ts_port}/"
+    echo -e "   Attach:     ship attach $name"
+}
+
+cmd_stop() {
+    local name
+    name=$(normalize "$1")
+
+    init_db
+
+    if ! ship_exists "$name"; then
+        echo -e "${RED}Error:${NC} ~$name is not registered."
+        exit 1
+    fi
+
+    if ! session_running "$name"; then
+        echo -e "${YELLOW}Not running:${NC} ~$name"
+        return
+    fi
+
+    local session
+    session=$(ship_get "$name" "session")
+
+    echo -e "${BLUE}Stopping${NC} ~$name..."
+
+    # Graceful shutdown via dojo |exit
+    tmux send-keys -t "$session" "|exit" Enter
+    sleep 3
+
+    # Force-kill if still alive
+    if session_running "$name"; then
+        tmux kill-session -t "$session" 2>/dev/null || true
+        echo -e "${GREEN}✓${NC} ~$name force-killed."
+    else
+        echo -e "${GREEN}✓${NC} ~$name stopped."
+    fi
+}
+
+cmd_list() {
+    init_db
+
+    local ships
+    ships=$(jq -r '.ships | keys | .[]' "$SHIPS_DB" 2>/dev/null || true)
+
+    if [[ -z "$ships" ]]; then
+        echo "No ships registered. Use 'ship new name' to create one."
+        return
+    fi
+
+    echo ""
+    printf "  ${BOLD}%-18s %-6s %-10s %s${NC}\n" "SHIP" "PORT" "STATUS" "TAILSCALE URL"
+    printf "  %-18s %-6s %-10s %s\n"              "----" "----" "------" "-------------"
+
+    while IFS= read -r name; do
+        [[ -z "$name" ]] && continue
+        local port ts_port url dot
+        port=$(ship_get "$name" "port")
+        ts_port=$(ship_get "$name" "tailscale_port")
+        [[ "$ts_port" == "null" || -z "$ts_port" ]] && ts_port=$(( port + TAILSCALE_OFFSET ))
+        url="https://${TAILSCALE_HOST}:${ts_port}/"
+
+        if session_running "$name"; then
+            dot="${GREEN}●${NC}"
+            status="running"
+        else
+            dot="${RED}○${NC}"
+            status="stopped"
+        fi
+
+        printf "  %-18s %-6s " "~$name" "$port"
+        printf "${dot} %-8s %s\n" "$status" "$url"
+    done <<< "$ships"
+
+    echo ""
+}
+
+cmd_attach() {
+    local name
+    name=$(normalize "$1")
+
+    init_db
+
+    if ! ship_exists "$name"; then
+        echo -e "${RED}Error:${NC} ~$name is not registered."
+        exit 1
+    fi
+
+    if ! session_running "$name"; then
+        echo -e "${RED}Error:${NC} ~$name is not running. Use 'ship start $name' first."
+        exit 1
+    fi
+
+    local session
+    session=$(ship_get "$name" "session")
+    tmux attach-session -t "$session"
+}
+
+cmd_rm() {
+    local name
+    name=$(normalize "$1")
+
+    init_db
+
+    if ! ship_exists "$name"; then
+        echo -e "${RED}Error:${NC} ~$name is not registered."
+        exit 1
+    fi
+
+    local pier ts_port
+    pier=$(ship_get "$name" "pier")
+    ts_port=$(ship_get "$name" "tailscale_port")
+    local port
+    port=$(ship_get "$name" "port")
+    [[ "$ts_port" == "null" || -z "$ts_port" ]] && ts_port=$(( port + TAILSCALE_OFFSET ))
+
+    echo -e "${RED}WARNING:${NC} This will permanently delete ~$name"
+    echo -e "         Pier: $pier"
+    echo ""
+    read -rp "Type the ship name (without ~) to confirm: " confirm
+
+    if [[ "$confirm" != "$name" ]]; then
+        echo "Aborted."
+        exit 0
+    fi
+
+    # Stop if running
+    if session_running "$name"; then
+        cmd_stop "$name"
+    fi
+
+    # Remove tailscale serve
+    echo -e "${BLUE}Removing${NC} tailscale serve :$ts_port..."
+    tailscale_remove "$ts_port"
+
+    # Remove pier
+    if [[ -d "$pier" ]]; then
+        rm -rf "$pier"
+        echo -e "${GREEN}✓${NC} Deleted pier at $pier"
+    else
+        echo -e "${YELLOW}Note:${NC} Pier not found at $pier (already gone?)"
+    fi
+
+    # Remove from DB
+    local tmp
+    tmp=$(mktemp)
+    jq --arg n "$name" 'del(.ships[$n])' "$SHIPS_DB" > "$tmp" && mv "$tmp" "$SHIPS_DB"
+
+    echo -e "${GREEN}✓${NC} ~$name removed."
+}
+
+cmd_ports() {
+    init_db
+
+    local ships
+    ships=$(jq -r '.ships | keys | .[]' "$SHIPS_DB" 2>/dev/null || true)
+
+    echo ""
+    printf "  ${BOLD}%-18s %-8s %-12s %s${NC}\n" "SHIP" "AMES/HTTP" "TS HTTPS" "TAILSCALE URL"
+    printf "  %-18s %-8s %-12s %s\n"              "----" "---------" "--------" "-------------"
+
+    if [[ -z "$ships" ]]; then
+        echo "  (none)"
+    else
+        while IFS= read -r name; do
+            [[ -z "$name" ]] && continue
+            local port ts_port
+            port=$(ship_get "$name" "port")
+            ts_port=$(ship_get "$name" "tailscale_port")
+            [[ "$ts_port" == "null" || -z "$ts_port" ]] && ts_port=$(( port + TAILSCALE_OFFSET ))
+            printf "  %-18s %-8s %-12s %s\n" \
+                "~$name" "$port" "$ts_port" "https://${TAILSCALE_HOST}:${ts_port}/"
+        done <<< "$ships"
+    fi
+
+    echo ""
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 0
+    fi
+
+    local cmd="$1"
+    shift
+
+    case "$cmd" in
+        new)
+            [[ $# -ge 1 ]] || { echo "Usage: ship new name"; exit 1; }
+            cmd_new "$1"
+            ;;
+        start)
+            [[ $# -ge 1 ]] || { echo "Usage: ship start name"; exit 1; }
+            cmd_start "$1"
+            ;;
+        stop)
+            [[ $# -ge 1 ]] || { echo "Usage: ship stop name"; exit 1; }
+            cmd_stop "$1"
+            ;;
+        list)
+            cmd_list
+            ;;
+        attach)
+            [[ $# -ge 1 ]] || { echo "Usage: ship attach name"; exit 1; }
+            cmd_attach "$1"
+            ;;
+        rm)
+            [[ $# -ge 1 ]] || { echo "Usage: ship rm name"; exit 1; }
+            cmd_rm "$1"
+            ;;
+        ports)
+            cmd_ports
+            ;;
+        help|-h|--help)
+            usage
+            ;;
+        *)
+            echo -e "${RED}Unknown command:${NC} $cmd"
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
